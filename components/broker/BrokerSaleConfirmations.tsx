@@ -5,6 +5,7 @@ import { Icon } from "@iconify/react"
 import { supabase } from "@/lib/supabase"
 import { apiMutate } from "@/lib/api-mutation"
 import ModernInput from "@/components/ModernInput"
+import StoreRejectionStockChoice from "@/components/StoreRejectionStockChoice"
 import BrokerConfirmModal from "@/components/broker/BrokerConfirmModal"
 import { useBreakpoint } from "@/app/hooks/useBreakpoint"
 import { usePagination } from "@/lib/hooks/usePagination"
@@ -35,6 +36,7 @@ type Sale = {
   status: string
   store_name: string
   rejection_reason: string | null
+  goods_returned: boolean | null
   discount_status: string | null
   denial_reason?: string | null
   denied_by?: string | null
@@ -57,6 +59,7 @@ export default function BrokerSaleConfirmations() {
   const [confirmModalKey, setConfirmModalKey] = useState(0)
   const [rejectingSale, setRejectingSale] = useState<Sale | null>(null)
   const [rejectReason, setRejectReason] = useState("")
+  const [rejectGoodsReturned, setRejectGoodsReturned] = useState<boolean | null>(null)
   const [message, setMessage] = useState("")
   const [notification, setNotification] = useState("")
   const [submitting, setSubmitting] = useState(false)
@@ -94,7 +97,7 @@ export default function BrokerSaleConfirmations() {
   async function fetchSales(bId: string) {
     const { data, error } = await supabase
       .from("store_sales")
-      .select("sale_id, items, total_amount, total_quantity, customer_name, payment_mode, delivery_mode, tricycle_id, truck_plate, sold_at, created_at, status, store_name, rejection_reason, discount_status, on_credit, credit_approval_id")
+      .select("sale_id, items, total_amount, total_quantity, customer_name, payment_mode, delivery_mode, tricycle_id, truck_plate, sold_at, created_at, status, store_name, rejection_reason, goods_returned, discount_status, on_credit, credit_approval_id")
       .eq("broker_id", bId)
       .order("sold_at", { ascending: false })
 
@@ -190,12 +193,14 @@ export default function BrokerSaleConfirmations() {
   function openRejectModal(sale: Sale) {
     setRejectingSale(sale)
     setRejectReason("")
+    setRejectGoodsReturned(null)
     setMessage("")
   }
 
   function closeRejectModal() {
     setRejectingSale(null)
     setRejectReason("")
+    setRejectGoodsReturned(null)
     setMessage("")
   }
 
@@ -204,23 +209,28 @@ export default function BrokerSaleConfirmations() {
       setMessage("Please provide a reason")
       return
     }
+    if (rejectGoodsReturned === null) {
+      setMessage("Choose whether the bags came back to the store")
+      return
+    }
 
     setSubmitting(true)
     try {
       const updateData: Record<string, unknown> = {
         status: "Rejected",
         rejection_reason: rejectReason.trim(),
+        goods_returned: rejectGoodsReturned,
       }
 
-      const { error } = await apiMutate("finance", {
+      const { data, error } = await apiMutate("finance", {
         action: "update",
         table: "store_sales",
         data: updateData,
         filters: { sale_id: rejectingSale.sale_id, status: "Pending", broker_id: brokerId },
       })
 
-      if (error) {
-        setMessage("Could not reject the sale")
+      if (error || (Array.isArray(data) && data.length === 0)) {
+        setMessage(error || "Could not reject the sale")
         setSubmitting(false)
         return
       }
@@ -441,6 +451,11 @@ export default function BrokerSaleConfirmations() {
                       <p style={{ margin: "0 0 4px 0", color: "#ef4444", fontSize: 12, fontWeight: 600 }}>Rejection reason</p>
                       <div style={{ padding: "8px 10px", background: "white", borderRadius: 6, border: "1px solid #fecaca", color: "#7f1d1d", fontSize: 12, fontStyle: "italic" }}>
                         &ldquo;{sale.rejection_reason}&rdquo;
+                        {sale.goods_returned === false && (
+                          <p style={{ margin: "4px 0 0", color: "#b45309", fontStyle: "normal", fontWeight: 600 }}>
+                            Bags did not return — stock stayed deducted.
+                          </p>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -506,6 +521,11 @@ export default function BrokerSaleConfirmations() {
             <p style={{ color: "#888", fontSize: 13, marginBottom: 20 }}>
               {rejectingSale.store_name} · {formatDate(rejectingSale.sold_at)}
             </p>
+
+            <StoreRejectionStockChoice
+              value={rejectGoodsReturned}
+              onChange={value => { setRejectGoodsReturned(value); setMessage("") }}
+            />
 
             <div style={{ marginBottom: 24 }}>
               <label style={labelStyle}>Reason for Rejection *</label>

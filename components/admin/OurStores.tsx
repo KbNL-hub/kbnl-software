@@ -31,6 +31,25 @@ type StockInfo = {
   products: { product: string; balance: number }[]
 }
 
+type EditProductLine = {
+  product: string
+  current: number
+  balance: string
+  isNew: boolean
+}
+
+type StockAdjustment = {
+  adjustment_id: string
+  product: string
+  previous_balance: number
+  new_balance: number
+  delta: number
+  reason: string
+  adjusted_by_name: string | null
+  adjusted_by_role: string | null
+  created_at: string
+}
+
 type PastVerification = {
   verification_id: string
   verification_session_id: string
@@ -72,8 +91,11 @@ export default function OurStores() {
   const [expandedStore, setExpandedStore] = useState<string | null>(null)
 
   const [newStoreName, setNewStoreName] = useState("")
-  const [editProducts, setEditProducts] = useState<{ product: string; balance: string }[]>([])
-  const [originalProducts, setOriginalProducts] = useState<string[]>([])
+  const [editProducts, setEditProducts] = useState<EditProductLine[]>([])
+  const [adjustmentReason, setAdjustmentReason] = useState("")
+  const [adjustmentHistory, setAdjustmentHistory] = useState<StockAdjustment[]>([])
+  const [adjustmentHistoryError, setAdjustmentHistoryError] = useState("")
+  const [historyLoading, setHistoryLoading] = useState(false)
   const [message, setMessage] = useState("")
   const [submitting, setSubmitting] = useState(false)
 
@@ -84,6 +106,9 @@ export default function OurStores() {
   const [expandedVerificationGroups, setExpandedVerificationGroups] = useState<Set<string>>(new Set())
 
   const nameRef = useRef<HTMLInputElement>(null)
+  // Guards the adjustment history against a slow response for a store the
+  // admin has already navigated away from.
+  const historyRequestRef = useRef(0)
 
   const loadAll = useCallback(async (showLoader = true) => {
     if (showLoader) setLoading(true)
@@ -126,12 +151,15 @@ export default function OurStores() {
   usePolling(() => loadAll(false), 120000)
 
   function closeModals() {
+    historyRequestRef.current++
     setShowAddModal(false)
     setShowStockModal(false)
     setEditingStore(null)
     setNewStoreName("")
     setEditProducts([])
-    setOriginalProducts([])
+    setAdjustmentReason("")
+    setAdjustmentHistory([])
+    setAdjustmentHistoryError("")
     setMessage("")
   }
 
@@ -176,18 +204,43 @@ export default function OurStores() {
   function openStockModal(store: StoreRow) {
     const stock = getStock(store.store_name)
     setEditingStore(store)
-    if (stock && stock.products.length > 0) {
-      setOriginalProducts(stock.products.map(p => p.product))
-      setEditProducts(stock.products.map(p => ({
-        product: p.product,
-        balance: String(p.balance),
-      })))
-    } else {
-      setOriginalProducts([])
-      setEditProducts([{ product: "", balance: "" }])
-    }
+    const lines = (stock?.products || []).map(p => ({
+      product: p.product,
+      current: p.balance,
+      balance: String(p.balance),
+      isNew: false,
+    }))
+    setEditProducts(lines.length > 0 ? lines : [{ product: "", current: 0, balance: "", isNew: true }])
+    setAdjustmentReason("")
+    setAdjustmentHistory([])
+    setAdjustmentHistoryError("")
     setShowStockModal(true)
     setMessage("")
+    fetchAdjustmentHistory(store.store_name)
+  }
+
+  async function fetchAdjustmentHistory(storeName: string) {
+    const requestId = ++historyRequestRef.current
+    setHistoryLoading(true)
+    setAdjustmentHistoryError("")
+    const { data, error } = await supabase
+      .from("store_stock_adjustments")
+      .select("adjustment_id, product, previous_balance, new_balance, delta, reason, adjusted_by_name, adjusted_by_role, created_at")
+      .eq("store_name", storeName)
+      .order("created_at", { ascending: false })
+      .limit(25)
+
+    // A newer request (or a closed modal) makes this response stale.
+    if (requestId !== historyRequestRef.current) return
+
+    if (error) {
+      console.error("Failed to load stock adjustment history", error)
+      setAdjustmentHistory([])
+      setAdjustmentHistoryError("Adjustment history could not be loaded.")
+    } else {
+      setAdjustmentHistory((data || []) as StockAdjustment[])
+    }
+    setHistoryLoading(false)
   }
 
   async function fetchVerificationHistory(storeName: string) {
@@ -268,69 +321,56 @@ export default function OurStores() {
   async function handleSaveStock() {
     if (!canEdit || !editingStore) return
 
-    const valid = editProducts.filter(p => p.product.trim() && p.balance !== "")
-    if (valid.length === 0) return setMessage("Add at least one product with a balance")
+    const reason = adjustmentReason.trim()
+    if (reason.length < 5) {
+      return setMessage("Enter a reason of at least 5 characters so this adjustment is auditable")
+    }
+
+    const valid = editProducts.filter(p => p.product.trim() && p.balance.trim() !== "")
+    if (valid.length === 0) return setMessage("Add at least one product with a counted balance")
+
+    const seen = new Set<string>()
+    for (const line of valid) {
+      const product = line.product.trim()
+      const key = product.toLowerCase()
+      if (seen.has(key)) {
+        return setMessage(`${product} appears more than once`)
+      }
+      seen.add(key)
+      if (!/^\d+$/.test(line.balance.trim())) {
+        return setMessage(`Invalid balance for ${product}`)
+      }
+    }
+
+    const adjustments = valid
+      .filter(line => parseInt(line.balance, 10) !== line.current)
+      .map(line => ({
+        product: line.product.trim(),
+        new_balance: parseInt(line.balance, 10),
+      }))
+
+    if (adjustments.length === 0) {
+      return setMessage("No balances have changed")
+    }
 
     setSubmitting(true)
+    setMessage("")
     try {
-      for (const line of valid) {
-        const qty = parseInt(line.balance, 10)
-        if (isNaN(qty) || qty < 0) {
-          setMessage(`Invalid balance for ${line.product}`)
-          setSubmitting(false)
-          return
-        }
-
-        const { data: existing } = await supabase
-          .from("store_stock")
-          .select("balance")
-          .eq("store_name", editingStore.store_name)
-          .eq("product", line.product.trim())
-          .single()
-
-        if (existing) {
-          const { error } = await apiMutate("finance", {
-            action: "update",
-            table: "store_stock",
-            data: { balance: qty, updated_at: new Date().toISOString() },
-            filters: { store_name: editingStore.store_name, product: line.product.trim() },
-          })
-          if (error) {
-            setMessage("Failed to update stock")
-            setSubmitting(false)
-            return
-          }
-        } else {
-          const { error } = await apiMutate("finance", {
-            action: "insert",
-            table: "store_stock",
-            data: {
-              store_name: editingStore.store_name,
-              product: line.product.trim(),
-              balance: qty,
-            },
-          })
-          if (error) {
-            setMessage("Failed to save stock")
-            setSubmitting(false)
-            return
-          }
-        }
+      const { error } = await apiMutate("finance", {
+        action: "rpc",
+        function: "adjust_store_stock_batch",
+        params: {
+          p_store: editingStore.store_name,
+          p_adjustments: adjustments,
+          p_reason: reason,
+        },
+      })
+      if (error) {
+        setMessage(error)
+        return
       }
-
-      const savedProducts = new Set(valid.map(v => v.product.trim()))
-      for (const origProduct of originalProducts) {
-        if (!savedProducts.has(origProduct)) {
-          await apiMutate("finance", {
-            action: "delete",
-            table: "store_stock",
-            filters: { store_name: editingStore.store_name, product: origProduct },
-          })
-        }
-      }
-
       closeModals()
-      loadAll(false)
+      await loadAll(false)
     } catch {
       setMessage("Network error, please try again")
     } finally {
@@ -777,7 +817,7 @@ export default function OurStores() {
                             e.currentTarget.style.background = "white"
                           }}
                         >
-                          Edit Stock
+                          Adjust Stock
                         </button>
                       )}
                       <button
@@ -911,7 +951,7 @@ export default function OurStores() {
                                 onMouseEnter={(e) => { e.currentTarget.style.background = "#f0f7ff" }}
                                 onMouseLeave={(e) => { e.currentTarget.style.background = "white" }}
                               >
-                                Edit Stock
+                                Adjust Stock
                               </button>
                             )}
                             <button
@@ -1078,7 +1118,7 @@ export default function OurStores() {
         </div>
       )}
 
-      {/* Edit Stock Modal */}
+      {/* Stock Adjustment Modal */}
       {showStockModal && editingStore && (
         <div
           onClick={closeModals}
@@ -1101,16 +1141,16 @@ export default function OurStores() {
               borderRadius: 16,
               padding: 32,
               width: "100%",
-              maxWidth: 480,
+              maxWidth: 760,
               maxHeight: "90vh",
               overflowY: "auto",
               boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
             }}
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
               <div>
                 <h3 style={{ margin: 0, color: "#0f172a", fontSize: FONT_SIZE.xl, fontWeight: 700 }}>
-                  Edit Stock
+                  Stock Adjustment
                 </h3>
                 <p style={{ margin: "4px 0 0", color: "#64748b", fontSize: FONT_SIZE.sm }}>
                   {editingStore.store_name}
@@ -1127,42 +1167,108 @@ export default function OurStores() {
               </button>
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 14, marginBottom: 24 }}>
-              {editProducts.map((line, idx) => (
-                <div
-                  key={idx}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1fr 120px auto",
-                    gap: 8,
-                    alignItems: "end",
-                  }}
-                >
-                  <div>
-                    {idx === 0 && <label style={labelStyle}>Product *</label>}
-                    <select
-                      value={line.product}
-                      onChange={(e) => {
-                        const next = [...editProducts]
-                        next[idx].product = e.target.value
-                        setEditProducts(next)
-                      }}
-                      style={{
-                        ...inputStyle,
-                        appearance: "none",
-                        background: "#f9f9f9 url(\"data:image/svg+xml,%3Csvg width='12' height='8' viewBox='0 0 12 8' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' stroke='%23999' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") no-repeat right 14px center",
-                      }}
-                    >
-                      <option value="">Select product</option>
-                      {allProducts.map((p) => (
-                        <option key={p} value={p}>{p}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    {idx === 0 && <label style={labelStyle}>Balance *</label>}
+            <div
+              style={{
+                padding: "10px 14px",
+                background: "#f0f7ff",
+                border: "1px solid #d6e9ff",
+                borderRadius: 8,
+                color: "#1e4f7a",
+                fontSize: FONT_SIZE.sm,
+                marginBottom: 20,
+              }}
+            >
+              Enter the counted balance. Every change is recorded with the previous balance, the
+              new balance, the reason and your name. Sales and supplies keep moving stock while
+              this window is open, so the database locks the row and applies the difference to the
+              balance it finds.
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 22 }}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1.4fr 100px 130px 80px 40px",
+                  gap: 8,
+                  alignItems: "center",
+                  color: "#64748b",
+                  fontSize: FONT_SIZE.xs,
+                  fontWeight: 600,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.04em",
+                }}
+              >
+                <span>Product</span>
+                <span style={{ textAlign: "right" }}>Current</span>
+                <span>Counted</span>
+                <span style={{ textAlign: "right" }}>Change</span>
+                <span />
+              </div>
+
+              {editProducts.map((line, idx) => {
+                const trimmed = line.balance.trim()
+                const parsed = /^\d+$/.test(trimmed) ? parseInt(trimmed, 10) : NaN
+                const delta = Number.isNaN(parsed) ? null : parsed - line.current
+                const deltaColor = delta === null ? "#94a3b8" : delta > 0 ? "#15803d" : delta < 0 ? "#b91c1c" : "#64748b"
+
+                return (
+                  <div
+                    key={idx}
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "1.4fr 100px 130px 80px 40px",
+                      gap: 8,
+                      alignItems: "center",
+                    }}
+                  >
+                    {line.isNew ? (
+                      <select
+                        value={line.product}
+                        onChange={(e) => {
+                          const next = [...editProducts]
+                          next[idx].product = e.target.value
+                          setEditProducts(next)
+                        }}
+                        style={{
+                          ...inputStyle,
+                          appearance: "none",
+                          background: "#f9f9f9 url(\"data:image/svg+xml,%3Csvg width='12' height='8' viewBox='0 0 12 8' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' stroke='%23999' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") no-repeat right 14px center",
+                        }}
+                      >
+                        <option value="">Select product</option>
+                        {allProducts
+                          .filter(p => !editProducts.some((other, otherIdx) => otherIdx !== idx && other.product === p))
+                          .map((p) => (
+                            <option key={p} value={p}>{p}</option>
+                          ))}
+                      </select>
+                    ) : (
+                      <div
+                        style={{
+                          padding: "12px 14px",
+                          background: "#f8fafc",
+                          border: "1px solid #e2e8f0",
+                          borderRadius: 8,
+                          color: "#0f172a",
+                          fontWeight: 600,
+                          fontSize: FONT_SIZE.base,
+                          minHeight: 48,
+                          display: "flex",
+                          alignItems: "center",
+                        }}
+                      >
+                        {line.product}
+                      </div>
+                    )}
+
+                    <div style={{ textAlign: "right", color: "#475569", fontSize: FONT_SIZE.sm }}>
+                      {line.current.toLocaleString()}
+                    </div>
+
                     <ModernInput
                       type="number"
+                      min="0"
+                      step="1"
                       placeholder="0"
                       value={line.balance}
                       onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1172,42 +1278,42 @@ export default function OurStores() {
                       }}
                       style={inputStyle}
                     />
+
+                    <div style={{ textAlign: "right", fontWeight: 700, color: deltaColor, fontSize: FONT_SIZE.sm }}>
+                      {delta === null ? "—" : delta > 0 ? `+${delta}` : delta}
+                    </div>
+
+                    <div>
+                      {line.isNew ? (
+                        <button
+                          onClick={() => setEditProducts(editProducts.filter((_, i) => i !== idx))}
+                          title="Remove this new product line"
+                          style={{
+                            width: 40,
+                            height: 40,
+                            background: "#fef2f2",
+                            border: "1px solid #fecaca",
+                            borderRadius: 8,
+                            cursor: "pointer",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            color: "#ef4444",
+                          }}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
-                  <div>
-                    {idx === 0 && <label style={{ ...labelStyle, visibility: "hidden" }}>.</label>}
-                    {editProducts.length > 1 && (
-                      <button
-                        onClick={() => {
-                          setEditProducts(editProducts.filter((_, i) => i !== idx))
-                        }}
-                        style={{
-                          width: 48,
-                          height: 48,
-                          background: "#fef2f2",
-                          border: "1px solid #fecaca",
-                          borderRadius: 8,
-                          cursor: "pointer",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          color: "#ef4444",
-                          transition: "all 0.2s ease",
-                        }}
-                        onMouseEnter={(e) => { e.currentTarget.style.background = "#fee2e2" }}
-                        onMouseLeave={(e) => { e.currentTarget.style.background = "#fef2f2" }}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <line x1="18" y1="6" x2="6" y2="18" />
-                          <line x1="6" y1="6" x2="18" y2="18" />
-                        </svg>
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                )
+              })}
 
               <button
-                onClick={() => setEditProducts([...editProducts, { product: "", balance: "" }])}
+                onClick={() => setEditProducts([...editProducts, { product: "", current: 0, balance: "", isNew: true }])}
                 style={{
                   padding: "10px 16px",
                   background: "#f8fafc",
@@ -1236,8 +1342,27 @@ export default function OurStores() {
                   <line x1="12" y1="5" x2="12" y2="19" />
                   <line x1="5" y1="12" x2="19" y2="12" />
                 </svg>
-                Add Product
+                Add another product
               </button>
+            </div>
+
+            <div style={{ marginBottom: 22 }}>
+              <label style={labelStyle}>Reason *</label>
+              <ModernInput
+                as="textarea"
+                rows={3}
+                maxLength={500}
+                placeholder="e.g. Physical count 11 Dec 2026 — book: Classic 4,700; Supaset 734; Supafix 399"
+                value={adjustmentReason}
+                onChange={e => setAdjustmentReason(e.target.value)}
+                style={{ ...inputStyle, minHeight: 84, resize: "vertical", fontFamily: "inherit" }}
+              />
+              <div style={{ display: "flex", justifyContent: "space-between", marginTop: 4 }}>
+                <span style={{ color: "#94a3b8", fontSize: FONT_SIZE.xs }}>
+                  Required. Stored with the adjustment and shown in the history below.
+                </span>
+                <span style={{ color: "#94a3b8", fontSize: FONT_SIZE.xs }}>{adjustmentReason.length}/500</span>
+              </div>
             </div>
 
             {message && (
@@ -1247,7 +1372,7 @@ export default function OurStores() {
                   background: "#fef2f2",
                   borderLeft: "4px solid #ef4444",
                   borderRadius: 4,
-                  marginBottom: 24,
+                  marginBottom: 20,
                   color: "#b91c1c",
                   fontSize: FONT_SIZE.sm,
                 }}
@@ -1289,8 +1414,70 @@ export default function OurStores() {
                   opacity: submitting ? 0.7 : 1,
                 }}
               >
-                {submitting ? "Saving..." : "Save Stock"}
+                {submitting ? "Posting..." : "Post adjustment"}
               </button>
+            </div>
+
+            <div style={{ marginTop: 28, paddingTop: 20, borderTop: "1px solid #e2e8f0" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                <div style={{ color: "#0f172a", fontWeight: 700, fontSize: FONT_SIZE.base }}>
+                  Recent adjustments
+                </div>
+                {historyLoading && (
+                  <span style={{ color: "#94a3b8", fontSize: FONT_SIZE.xs }}>Loading…</span>
+                )}
+              </div>
+
+              {adjustmentHistoryError ? (
+                <p style={{ margin: 0, color: "#b91c1c", fontSize: FONT_SIZE.sm }}>
+                  {adjustmentHistoryError}
+                </p>
+              ) : adjustmentHistory.length === 0 ? (
+                <p style={{ margin: 0, color: "#94a3b8", fontSize: FONT_SIZE.sm }}>
+                  No manual adjustments have been recorded for this store.
+                </p>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 240, overflowY: "auto" }}>
+                  {adjustmentHistory.map((a) => (
+                    <div
+                      key={a.adjustment_id}
+                      style={{
+                        padding: "10px 12px",
+                        background: "#f8fafc",
+                        border: "1px solid #e2e8f0",
+                        borderRadius: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                        <span style={{ color: "#0f172a", fontWeight: 600, fontSize: FONT_SIZE.sm }}>
+                          {a.product}
+                        </span>
+                        <span
+                          style={{
+                            color: a.delta > 0 ? "#15803d" : "#b91c1c",
+                            fontWeight: 700,
+                            fontSize: FONT_SIZE.sm,
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {a.delta > 0 ? `+${a.delta}` : a.delta} bags
+                        </span>
+                      </div>
+                      <div style={{ marginTop: 2, color: "#64748b", fontSize: FONT_SIZE.xs }}>
+                        {a.previous_balance.toLocaleString()} → {a.new_balance.toLocaleString()} ·{" "}
+                        {new Date(a.created_at).toLocaleString()}
+                      </div>
+                      <div style={{ marginTop: 4, color: "#475569", fontSize: FONT_SIZE.xs }}>
+                        {a.reason}
+                      </div>
+                      <div style={{ marginTop: 2, color: "#94a3b8", fontSize: FONT_SIZE.xs }}>
+                        {a.adjusted_by_name || "Unknown"}
+                        {a.adjusted_by_role ? ` (${a.adjusted_by_role})` : ""}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

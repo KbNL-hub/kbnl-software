@@ -12,6 +12,7 @@ import { selectInChunks } from "@/lib/supabase-batch"
 import { fetchStores } from "@/lib/stores"
 import ModernInput from "@/components/ModernInput"
 import PaginationControls from "@/components/PaginationControls"
+import StoreRejectionStockChoice from "@/components/StoreRejectionStockChoice"
 import { calculateStockBalances, TransactionEvent } from "@/lib/stock-utils"
 import { ROLE_LABELS, isRole } from "@/lib/roles"
 
@@ -42,6 +43,7 @@ type StoreSale = {
   bank_name: string | null
   depositor_name: string | null
   rejection_reason: string | null
+  goods_returned: boolean | null
   sale_type: string | null
   discount_status: string | null
   driver_name?: string | null
@@ -82,6 +84,7 @@ type ActivityItem = {
   bank_name?: string | null
   depositor_name?: string | null
   rejection_reason?: string | null
+  goods_returned?: boolean | null
   sale_type?: string | null
   driver_name?: string | null
   kbnl_truck_no?: string | null
@@ -157,6 +160,7 @@ export default function StoreSales() {
   const [sales, setSales] = useState<StoreSale[]>([])
   const [supplies, setSupplies] = useState<StoreSupply[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState("")
   const [filterStatus, setFilterStatus] = useState("All")
   const [viewMode, setViewMode] = useState<ViewMode>(isMobile ? "card" : "table")
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
@@ -164,6 +168,7 @@ export default function StoreSales() {
   const [showRejectModal, setShowRejectModal] = useState(false)
   const [rejectingSale, setRejectingSale] = useState<ActivityItem | null>(null)
   const [rejectReason, setRejectReason] = useState("")
+  const [rejectGoodsReturned, setRejectGoodsReturned] = useState<boolean | null>(null)
   const [isRejecting, setIsRejecting] = useState(false)
   const [isResubmitting, setIsResubmitting] = useState(false)
   const [message, setMessage] = useState("")
@@ -192,13 +197,24 @@ export default function StoreSales() {
   }, [])
 
   async function fetchSales() {
-    const { data, error } = await supabase
-      .from("store_sales")
-      .select("sale_id, store_name, items, total_amount, total_quantity, customer_name, payment_mode, delivery_mode, tricycle_id, truck_plate, broker_id, sold_at, created_at, status, bank_name, depositor_name, rejection_reason, sale_type, discount_status, driver_name, posted_by, posted_at")
-      .order("sold_at", { ascending: false })
+    // PostgREST caps a response at 1000 rows. This view spans every store, so
+    // without paging the oldest sales silently disappear once the company
+    // passes 1000 records.
+    const PAGE = 1000
+    const data: StoreSale[] = []
+    for (let from = 0; ; from += PAGE) {
+      const { data: page, error } = await supabase
+        .from("store_sales")
+        .select("sale_id, store_name, items, total_amount, total_quantity, customer_name, payment_mode, delivery_mode, tricycle_id, truck_plate, broker_id, sold_at, created_at, status, bank_name, depositor_name, rejection_reason, goods_returned, sale_type, discount_status, driver_name, posted_by, posted_at")
+        .order("sold_at", { ascending: false })
+        .order("sale_id", { ascending: true })
+        .range(from, from + PAGE - 1)
 
-    if (error) throw error
-    if (!data) return []
+      if (error) throw error
+      data.push(...((page || []) as StoreSale[]))
+      if (!page || page.length < PAGE) break
+    }
+    if (data.length === 0) return []
 
     const brokerIds = [...new Set(data.map(s => s.broker_id).filter(Boolean))]
     const brokerMap = new Map<string, string>()
@@ -305,6 +321,7 @@ export default function StoreSales() {
 
   const loadAll = useCallback(async (showLoading = true) => {
     if (showLoading) setLoading(true)
+    setLoadError("")
     try {
       const [salesData, suppliesData] = await Promise.all([fetchSales(), fetchSupplies()])
       setSales(salesData)
@@ -319,11 +336,17 @@ export default function StoreSales() {
         setProfilesMap(pMap)
       }
 
-      const { data: stockRows } = await supabase.from("store_stock").select("store_name, balance")
+      const { data: stockRows, error: stockErr } = await supabase.from("store_stock").select("store_name, balance")
+      if (stockErr) throw stockErr
       const currentBalanceMap = new Map<string, number>()
       for (const row of stockRows || []) {
         currentBalanceMap.set(row.store_name, (currentBalanceMap.get(row.store_name) || 0) + row.balance)
       }
+
+      const { data: adjustmentRows, error: adjustmentErr } = await supabase
+        .from("store_stock_adjustments")
+        .select("adjustment_id, store_name, delta, created_at")
+      if (adjustmentErr) throw adjustmentErr
 
       const events: TransactionEvent[] = []
 
@@ -333,7 +356,10 @@ export default function StoreSales() {
           kind: "sale",
           store_name: sale.store_name,
           total_quantity: sale.total_quantity,
+          // Entry time is when the stock ledger actually moved.
           timestamp: sale.created_at,
+          status: sale.status,
+          goods_returned: sale.goods_returned,
         })
       }
 
@@ -347,10 +373,21 @@ export default function StoreSales() {
         })
       }
 
+      for (const adjustment of adjustmentRows || []) {
+        events.push({
+          id: adjustment.adjustment_id,
+          kind: "adjustment",
+          store_name: adjustment.store_name,
+          total_quantity: adjustment.delta,
+          timestamp: adjustment.created_at,
+        })
+      }
+
       const balances = calculateStockBalances(events, currentBalanceMap)
       setStockBalances(balances)
     } catch (err) {
       console.error("Error loading store activity:", err)
+      setLoadError("Store activity could not be loaded. The figures shown may be incomplete.")
     } finally {
       if (showLoading) setLoading(false)
     }
@@ -384,6 +421,7 @@ export default function StoreSales() {
       bank_name: s.bank_name,
       depositor_name: s.depositor_name,
       rejection_reason: s.rejection_reason,
+      goods_returned: s.goods_returned,
       sale_type: s.sale_type,
       driver_name: s.driver_name,
       kbnl_truck_no: s.kbnl_truck_no,
@@ -465,6 +503,9 @@ export default function StoreSales() {
   function openRejectModal(sale: ActivityItem) {
     setRejectingSale(sale)
     setRejectReason(sale.rejection_reason || "")
+    // A live sale must answer afresh. An already rejected sale shows the
+    // answer that produced the current stock balance.
+    setRejectGoodsReturned(sale.status === "Rejected" ? (sale.goods_returned ?? null) : null)
     setMessage("")
     setShowRejectModal(true)
   }
@@ -473,6 +514,7 @@ export default function StoreSales() {
     setShowRejectModal(false)
     setRejectingSale(null)
     setRejectReason("")
+    setRejectGoodsReturned(null)
     setMessage("")
   }
 
@@ -482,19 +524,37 @@ export default function StoreSales() {
       setMessage("Please provide a reason for rejection")
       return
     }
+
+    // Editing the reason of an already rejected sale must not touch the
+    // decision or the stock effect. Only a live sale being rejected needs the
+    // status and the answer; resending them could rewrite a legacy NULL or
+    // trip the immutability guard. A wrong answer is corrected through an
+    // audited stock adjustment, not by editing the reason.
+    const isAlreadyRejected = rejectingSale.status === "Rejected"
+    if (!isAlreadyRejected && rejectGoodsReturned === null) {
+      setMessage("Choose whether the bags came back to the store")
+      return
+    }
+
     setIsRejecting(true)
     try {
+      const payload: Record<string, unknown> = { rejection_reason: rejectReason.trim() }
+      if (!isAlreadyRejected) {
+        payload.status = "Rejected"
+        payload.goods_returned = rejectGoodsReturned
+      }
       const { data, error } = await apiMutate("finance", {
         action: "update",
         table: "store_sales",
-        data: { status: "Rejected", rejection_reason: rejectReason.trim() },
+        data: payload,
         filters: { sale_id: rejectingSale.sale_id },
       })
       if (error || (Array.isArray(data) && data.length === 0)) {
-        setMessage("Failed to reject sale")
+        setMessage(error || "Failed to reject sale")
         setIsRejecting(false)
         return
       }
+      setIsRejecting(false)
       closeRejectModal()
       loadAll()
     } catch (err) {
@@ -511,14 +571,15 @@ export default function StoreSales() {
       const { data, error } = await apiMutate("finance", {
         action: "update",
         table: "store_sales",
-        data: { status: "Pending", rejection_reason: null },
+        data: { status: "Pending", rejection_reason: null, goods_returned: null },
         filters: { sale_id: sale.sale_id },
       })
       if (error || (Array.isArray(data) && data.length === 0)) {
-        setMessage("Failed to resubmit sale")
+        setMessage(error || "Failed to resubmit sale")
         setIsResubmitting(false)
         return
       }
+      setIsResubmitting(false)
       closeRejectModal()
       loadAll()
     } catch (err) {
@@ -580,6 +641,18 @@ export default function StoreSales() {
 
   return (
     <div style={{ minHeight: "100vh", background: "#f8fafc", padding: isMobile ? "16px" : "32px", fontFamily: "'Inter', sans-serif" }}>
+      {loadError && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, background: "#fffbeb", border: "1px solid #f5a623", borderRadius: 10, padding: "12px 14px", marginBottom: 20 }}>
+          <Icon icon="mdi:alert-circle-outline" width={20} color="#b45309" />
+          <span style={{ flex: 1, fontSize: FONT_SIZE.sm, color: "#92400e" }}>{loadError}</span>
+          <button
+            onClick={() => loadAll()}
+            style={{ padding: "6px 12px", background: "white", color: "#b45309", border: "1px solid #f5a623", borderRadius: 6, cursor: "pointer", fontSize: FONT_SIZE.sm, fontWeight: 600, minHeight: 34 }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
       <div style={{ display: "flex", flexDirection: isMobile ? "column" : "row", justifyContent: "space-between", alignItems: isMobile ? "flex-start" : "center", gap: 16, marginBottom: 24 }}>
         <div>
           <h1 style={{ margin: 0, color: "#0f172a", fontSize: isMobile ? FONT_SIZE["2xl"] : FONT_SIZE["3xl"], fontWeight: 700, letterSpacing: "-0.5px" }}>
@@ -1023,6 +1096,11 @@ export default function StoreSales() {
                             <div style={{ padding: "8px 10px", background: "white", borderRadius: 6, border: "1px solid #fecaca", color: "#7f1d1d", fontSize: FONT_SIZE.xs, fontStyle: "italic" }}>
                               &ldquo;{item.rejection_reason}&rdquo;
                             </div>
+                            {item.goods_returned === false && (
+                              <p style={{ margin: "6px 0 0", color: "#b45309", fontSize: FONT_SIZE.xs, fontWeight: 600 }}>
+                                Bags did not return — stock stayed deducted.
+                              </p>
+                            )}
                           </div>
                         </div>
                       )}
@@ -1069,7 +1147,7 @@ export default function StoreSales() {
                       )}
                     </div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#f0f7ff", borderRadius: 8, padding: "10px 14px", marginTop: 12, marginBottom: 12, border: "1px solid #bfdbfe" }}>
+                    <div title="Balance immediately after this sale was entered in the system" style={{ display: "flex", alignItems: "center", gap: 8, background: "#f0f7ff", borderRadius: 8, padding: "10px 14px", marginTop: 12, marginBottom: 12, border: "1px solid #bfdbfe" }}>
                       <Icon icon="mdi:package-variant" width={18} color="#0070f3" />
                       <span style={{ fontSize: FONT_SIZE.sm, color: "#475569", fontWeight: 500 }}>Total bags remaining:</span>
                       <span style={{ fontSize: FONT_SIZE.lg, fontWeight: 700, color: "#0070f3" }}>{(item.sale_id ? stockBalances.get(item.sale_id) ?? 0 : 0).toLocaleString()}</span>
@@ -1275,6 +1353,11 @@ export default function StoreSales() {
                           {item.status === "Rejected" && item.rejection_reason && (
                             <div style={{ marginTop: 6, padding: "6px 8px", background: "white", borderRadius: 6, border: "1px solid #fecaca", color: "#7f1d1d", fontSize: FONT_SIZE.xs, fontStyle: "italic", maxWidth: 220 }}>
                               &ldquo;{item.rejection_reason}&rdquo;
+                              {item.goods_returned === false && (
+                                <p style={{ margin: "4px 0 0", color: "#b45309", fontStyle: "normal", fontWeight: 600 }}>
+                                  Bags did not return — stock stayed deducted.
+                                </p>
+                              )}
                             </div>
                           )}
                           {item.status === "Posted" && (
@@ -1363,7 +1446,7 @@ onClick={() => handleResubmit(item)}
                             </div>
                           )}
                         </td>
-                        <td style={{ padding: "12px 16px", fontSize: FONT_SIZE.base, fontWeight: 600, color: "#0070f3" }}>
+                        <td title="Balance immediately after this sale was entered in the system" style={{ padding: "12px 16px", fontSize: FONT_SIZE.base, fontWeight: 600, color: "#0070f3" }}>
                           {item.sale_id ? (stockBalances.get(item.sale_id) ?? 0).toLocaleString() : "—"}
                         </td>
                         <td style={{ padding: "12px 16px", color: "#94a3b8", fontSize: FONT_SIZE.xs }}>{new Date(item.date).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })} {new Date(item.date).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</td>
@@ -1442,6 +1525,15 @@ onClick={() => handleResubmit(item)}
                 </p>
               )}
             </div>
+
+            {rejectingSale.status === "Rejected" ? (
+              <StoreRejectionStockChoice value={rejectingSale.goods_returned ?? null} readOnly />
+            ) : (
+              <StoreRejectionStockChoice
+                value={rejectGoodsReturned}
+                onChange={value => { setRejectGoodsReturned(value); setMessage("") }}
+              />
+            )}
 
             <div style={{ marginBottom: 16 }}>
               <label style={{ display: "block", marginBottom: 6, color: "#475569", fontSize: FONT_SIZE.sm, fontWeight: 600 }}>

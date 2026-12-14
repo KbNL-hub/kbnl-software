@@ -69,6 +69,7 @@ type Sale = {
   status: string
   officer_id: string
   rejection_reason: string | null
+  goods_returned: boolean | null
   sale_type: string | null
 }
 
@@ -105,6 +106,7 @@ export default function StoreSupervisorDashboard() {
   const [salesPaymentFilter, setSalesPaymentFilter] = useState("")
   const [salesSortByAdded, setSalesSortByAdded] = useState(false)
   const [stockBalances, setStockBalances] = useState<Map<string, number>>(new Map())
+  const [dataError, setDataError] = useState("")
   const storeGenerationRef = useRef(0)
   const PAGE_SIZE = 50
 
@@ -157,13 +159,16 @@ export default function StoreSupervisorDashboard() {
     if (!selectedStore) return
     const gen = ++storeGenerationRef.current
     async function load() {
+      setDataError("")
       const [freshStock, freshSales] = await Promise.all([
         fetchStock(selectedStore),
         fetchSales(selectedStore),
         fetchPastVerifications(selectedStore),
       ])
       if (gen !== storeGenerationRef.current) return
-      computeStockBalances(selectedStore, freshSales || [], freshStock || [])
+      if (freshStock && freshSales) {
+        computeStockBalances(selectedStore, freshSales, freshStock)
+      }
       setExpandedGroups(new Set())
       setLastUpdated(new Date())
     }
@@ -172,6 +177,7 @@ export default function StoreSupervisorDashboard() {
 
   usePolling(async () => {
     const gen = ++storeGenerationRef.current
+    setDataError("")
     const [freshStock, freshSales] = await Promise.all([
       fetchStock(selectedStore),
       fetchSales(selectedStore),
@@ -179,7 +185,9 @@ export default function StoreSupervisorDashboard() {
       refetchStops(),
     ])
     if (gen !== storeGenerationRef.current) return
-    computeStockBalances(selectedStore, freshSales || [], freshStock || [])
+    if (freshStock && freshSales) {
+      computeStockBalances(selectedStore, freshSales, freshStock)
+    }
     setLastUpdated(new Date())
   }, 120000, !!selectedStore)
 
@@ -196,24 +204,44 @@ export default function StoreSupervisorDashboard() {
     }
   }, [stock, verificationRows.length])
 
-  async function fetchStock(storeName: string) {
-    const { data } = await supabase
+  async function fetchStock(storeName: string): Promise<StockBalance[] | null> {
+    const { data, error } = await supabase
       .from("store_stock")
       .select("product, balance")
       .eq("store_name", storeName)
       .order("product", { ascending: true })
+    if (error) {
+      console.error("Failed to load store stock", error)
+      setDataError("Live stock could not be loaded. The balances shown may be out of date.")
+      return null
+    }
     const stockData = data || []
     setStock(stockData)
     return stockData
   }
 
-  async function fetchSales(storeName: string) {
-    const { data } = await supabase
-      .from("store_sales")
-      .select("sale_id, items, total_amount, total_quantity, customer_name, payment_mode, delivery_mode, tricycle_id, truck_plate, sold_at, created_at, broker_id, status, officer_id, rejection_reason, sale_type")
-      .eq("store_name", storeName)
-      .order("sold_at", { ascending: false })
-    const salesData = data || []
+  async function fetchSales(storeName: string): Promise<Sale[] | null> {
+    // PostgREST returns at most 1000 rows per request; page through the
+    // history so older sales are not silently dropped.
+    const PAGE = 1000
+    const salesData: Sale[] = []
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await supabase
+        .from("store_sales")
+        .select("sale_id, items, total_amount, total_quantity, customer_name, payment_mode, delivery_mode, tricycle_id, truck_plate, sold_at, created_at, broker_id, status, officer_id, rejection_reason, goods_returned, sale_type")
+        .eq("store_name", storeName)
+        .order("sold_at", { ascending: false })
+        .order("sale_id", { ascending: true })
+        .range(from, from + PAGE - 1)
+      if (error) {
+        console.error("Failed to load store sales", error)
+        setDataError("Live sales could not be loaded. The figures shown may be out of date.")
+        return null
+      }
+      const page = (data || []) as Sale[]
+      salesData.push(...page)
+      if (page.length < PAGE) break
+    }
     setSales(salesData)
     return salesData
   }
@@ -229,19 +257,41 @@ export default function StoreSupervisorDashboard() {
   }
 
   async function computeStockBalances(storeName: string, salesData: Sale[], stockData: StockBalance[]) {
-    const { data: supplyConfs } = await supabase
+    const { data: supplyConfs, error: confError } = await supabase
       .from("store_supply_confirmations")
       .select("confirmation_id, store_name, confirmed_at")
       .eq("store_name", storeName)
 
+    if (confError) {
+      console.error("Failed to load supply history for balance trail", confError)
+      setDataError("The stock balance trail could not be rebuilt. Refresh to try again.")
+      return
+    }
+
     const confIds = (supplyConfs || []).map(c => c.confirmation_id)
     let supplyLines: { confirmation_id: string; quantity: number }[] = []
     if (confIds.length > 0) {
-      const { data: lines } = await supabase
+      const { data: lines, error: linesError } = await supabase
         .from("store_supply_lines")
         .select("confirmation_id, quantity")
         .in("confirmation_id", confIds)
+      if (linesError) {
+        console.error("Failed to load supply lines for balance trail", linesError)
+        setDataError("The stock balance trail could not be rebuilt. Refresh to try again.")
+        return
+      }
       supplyLines = lines || []
+    }
+
+    const { data: adjustments, error: adjError } = await supabase
+      .from("store_stock_adjustments")
+      .select("adjustment_id, delta, created_at")
+      .eq("store_name", storeName)
+
+    if (adjError) {
+      console.error("Failed to load stock adjustments for balance trail", adjError)
+      setDataError("The stock balance trail could not be rebuilt. Refresh to try again.")
+      return
     }
 
     const linesByConf = new Map<string, number>()
@@ -270,7 +320,20 @@ export default function StoreSupervisorDashboard() {
         kind: "sale",
         store_name: storeName,
         total_quantity: sale.total_quantity || 0,
+        // Entry time is when the stock ledger actually moved.
         timestamp: sale.created_at,
+        status: sale.status,
+        goods_returned: sale.goods_returned,
+      })
+    }
+
+    for (const adjustment of adjustments || []) {
+      events.push({
+        id: adjustment.adjustment_id,
+        kind: "adjustment",
+        store_name: storeName,
+        total_quantity: adjustment.delta,
+        timestamp: adjustment.created_at,
       })
     }
 
@@ -547,6 +610,12 @@ export default function StoreSupervisorDashboard() {
       </div>
 
       <div style={{ padding: isMobile ? "16px" : "32px", maxWidth: 1200, margin: "0 auto" }}>
+        {dataError && (
+          <div style={{ display: "flex", alignItems: "center", gap: 10, background: "#fffbeb", border: "1px solid #f5a623", borderRadius: 10, padding: "12px 14px", marginBottom: 20 }}>
+            <Icon icon="mdi:alert-circle-outline" width={20} color="#b45309" />
+            <span style={{ flex: 1, fontSize: FONT_SIZE.sm, color: "#92400e" }}>{dataError}</span>
+          </div>
+        )}
         {/* Stock Summary */}
         <div style={{ background: "white", border: "1px solid #e2e8f0", borderRadius: 12, padding: isMobile ? 16 : 24, marginBottom: 24, boxShadow: "0 1px 3px rgba(0,0,0,0.05)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
@@ -819,6 +888,11 @@ export default function StoreSupervisorDashboard() {
                               <span style={{ fontSize: FONT_SIZE.xs, fontWeight: 600, color: "#b91c1c" }}>Rejected:</span>
                               <span style={{ fontSize: FONT_SIZE.sm, color: "#7f1d1d", fontStyle: "italic", background: "white", padding: "2px 8px", borderRadius: 4, border: "1px solid #fecaca" }}>&ldquo;{sale.rejection_reason}&rdquo;</span>
                             </div>
+                            {sale.goods_returned === false && (
+                              <p style={{ margin: "6px 0 0", fontSize: FONT_SIZE.xs, color: "#b45309", fontWeight: 600 }}>
+                                Bags did not return — stock stayed deducted.
+                              </p>
+                            )}
                           </div>
                         )}
                       </div>
@@ -845,7 +919,7 @@ export default function StoreSupervisorDashboard() {
                       )                      )}
                     </div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, background: "#f0f7ff", borderRadius: 8, padding: "10px 14px", marginTop: 12, border: "1px solid #bfdbfe" }}>
+                    <div title="Balance immediately after this sale was entered in the system" style={{ display: "flex", alignItems: "center", gap: 8, background: "#f0f7ff", borderRadius: 8, padding: "10px 14px", marginTop: 12, border: "1px solid #bfdbfe" }}>
                       <Icon icon="mdi:package-variant" width={18} color="#0070f3" />
                       <span style={{ fontSize: FONT_SIZE.sm, color: "#475569", fontWeight: 500 }}>Total bags remaining:</span>
                       <span style={{ fontSize: FONT_SIZE.lg, fontWeight: 700, color: "#0070f3" }}>{(stockBalances.get(sale.sale_id) ?? 0).toLocaleString()}</span>

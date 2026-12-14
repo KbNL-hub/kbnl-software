@@ -26,7 +26,7 @@ const supabaseAdmin = createClient(
 )
 
 const ALLOWED_TABLES = ["customer_payments", "broker_credits", "store_sales", "store_supply_confirmations", "store_supply_lines", "cash_expenses", "cash_expense_items", "cash_offices", "cash_deposits", "admin_office_assignments", "Customers", "Brokers", "store_stock", "store_officers", "stock_verifications", "price_adjustments", "credit_approvals", "customer_charts", "new_bookings", "booking_supply_events"] as const
-const ALLOWED_RPCS = ["decrement_store_stock", "adjust_store_stock", "log_store_sale", "update_store_sale", "add_cash_deposit", "authorise_cash_expense", "create_transaction", "supply_booking"] as const
+const ALLOWED_RPCS = ["log_store_sale", "update_store_sale", "adjust_store_stock_with_reason", "adjust_store_stock_batch", "add_cash_deposit", "authorise_cash_expense", "create_transaction", "supply_booking"] as const
 
 const TABLE_ROLES: Record<string, string[]> = {
   customer_payments: ["Broker", "Admin", "SuperAdmin", "DeskOfficer", "Supervisor"],
@@ -66,10 +66,12 @@ const CASH_EXPENSE_POSTING_ROLES = ["Admin", "SuperAdmin", "DeskOfficer", "CashA
 const CASH_EXPENSE_RESOLUTION_ROLES = ["Admin", "SuperAdmin", "Broker", "CashAuthorizer", "DeskOfficer"]
 
 const RPC_ROLES: Record<string, string[]> = {
-  decrement_store_stock: ["StoreOfficer", "Admin", "SuperAdmin"],
-  adjust_store_stock: ["StoreOfficer", "Admin", "SuperAdmin", "StoreSupervisor", "Supervisor"],
   log_store_sale: ["StoreOfficer", "Admin", "SuperAdmin"],
   update_store_sale: ["StoreOfficer", "Admin", "SuperAdmin"],
+  // Manual stock corrections are an admin control. Every one carries a
+  // reason and is written to store_stock_adjustments in the same transaction.
+  adjust_store_stock_with_reason: ["Admin", "SuperAdmin"],
+  adjust_store_stock_batch: ["Admin", "SuperAdmin"],
   add_cash_deposit: ["CashOfficer", "Admin", "SuperAdmin", "Broker", "CashAuthorizer", "DeskOfficer"],
   authorise_cash_expense: ["Admin", "SuperAdmin", "Broker", "CashAuthorizer", "DeskOfficer"],
   create_transaction: ["Admin", "SuperAdmin"],
@@ -77,10 +79,10 @@ const RPC_ROLES: Record<string, string[]> = {
 }
 
 const RPC_PARAM_SCHEMAS: Record<string, string[]> = {
-  decrement_store_stock: ["p_store", "p_product", "p_qty"],
-  adjust_store_stock: ["p_store", "p_product", "p_delta"],
   log_store_sale: ["p_sale"],
   update_store_sale: ["p_sale_id", "p_sale"],
+  adjust_store_stock_with_reason: ["p_store", "p_product", "p_new_balance", "p_reason"],
+  adjust_store_stock_batch: ["p_store", "p_adjustments", "p_reason"],
   add_cash_deposit: ["p_office_name", "p_amount", "p_note", "p_deposited_by"],
   authorise_cash_expense: ["p_expense_id", "p_admin_id", "p_notes"],
   create_transaction: ["p_from_account", "p_to_account", "p_amount", "p_description", "p_created_by"],
@@ -151,11 +153,16 @@ function validateStatusTransition(
     return { error: `Cash expenses cannot be changed to ${status} here; use the dedicated endpoint`, status: 400 }
   }
 
-  // Rejecting a sale returns its bags to the shelf, so it is limited to the
-  // roles that may void a sale.
+  // Rejecting a sale may or may not return its bags. The caller has to state
+  // which: the database trigger restores stock only when goods_returned is
+  // true, and keeps it deducted when false (a duplicate sale whose bags left
+  // under another record). It is limited to the roles that may void a sale.
   if (table === "store_sales" && status === "Rejected") {
     if (!roles.some(r => STORE_SALE_REJECTION_ROLES.includes(r))) {
       return { error: "You do not have permission to reject store sales", status: 403 }
+    }
+    if (typeof data.goods_returned !== "boolean") {
+      return { error: "Choose whether the rejected bags came back to the store", status: 400 }
     }
   }
 
@@ -313,11 +320,45 @@ export async function POST(req: NextRequest) {
         safeParams = { ...safeParams, p_sale: sale }
       }
 
+      // Manual stock adjustments are attributed server-side: the client can
+      // choose the new balance and the reason, but never the actor.
+      if (fnName === "adjust_store_stock_with_reason" || fnName === "adjust_store_stock_batch") {
+        let actorName: string | undefined
+        const { data: profile } = await supabaseAdmin
+          .from("Profiles")
+          .select("full_name")
+          .eq("user_id", rpcAuth.userId)
+          .maybeSingle()
+        actorName = (profile as Record<string, unknown> | null)?.full_name as string | undefined
+        if (!actorName) {
+          const { data: officer } = await supabaseAdmin
+            .from("store_officers")
+            .select("full_name")
+            .eq("officer_id", rpcAuth.userId)
+            .maybeSingle()
+          actorName = (officer as Record<string, unknown> | null)?.full_name as string | undefined
+        }
+        // Record the role that authorised the adjustment, not whichever role
+        // happens to be first on the account.
+        const actorRole = rpcAuth.roles.includes("SuperAdmin")
+          ? "SuperAdmin"
+          : rpcAuth.roles.includes("Admin")
+            ? "Admin"
+            : rpcAuth.primaryRole
+
+        safeParams = {
+          ...safeParams,
+          p_actor: rpcAuth.userId,
+          p_actor_name: actorName || actorRole,
+          p_actor_role: actorRole,
+        }
+      }
+
       // Store officers may only move stock for their own store. The RPC takes
       // the store name from the payload, so the check has to happen here.
       // Admins, supervisors and store supervisors are not store officers and
       // are not scoped this way.
-      if (fnName === "log_store_sale" || fnName === "update_store_sale" || fnName === "adjust_store_stock") {
+      if (fnName === "log_store_sale" || fnName === "update_store_sale") {
         const isStoreOfficer = rpcAuth.roles.includes("StoreOfficer")
         const isPrivileged = rpcAuth.roles.some(r => ["Admin", "SuperAdmin"].includes(r))
         if (isStoreOfficer && !isPrivileged) {
@@ -333,8 +374,6 @@ export async function POST(req: NextRequest) {
           let targetStore: string | undefined
           if (fnName === "log_store_sale") {
             targetStore = (safeParams.p_sale as Record<string, unknown> | undefined)?.store_name as string | undefined
-          } else if (fnName === "adjust_store_stock") {
-            targetStore = safeParams.p_store as string | undefined
           } else {
             const { data: saleRow } = await supabaseAdmin
               .from("store_sales")
@@ -357,6 +396,19 @@ export async function POST(req: NextRequest) {
         if (message.includes("insufficient_stock")) {
           return buildError(message.replace("insufficient_stock:", "").trim() || "Not enough stock", 400)
         }
+        // Manual adjustment validation is a business rule too. Return a
+        // readable 400 instead of a generic server error.
+        const adjustmentErrors: Record<string, string> = {
+          reason_required: "A reason is required for every stock adjustment",
+          invalid_balance: "The new balance must be zero or a positive whole number",
+          store_required: "A store is required",
+          product_required: "A product is required",
+          adjustments_required: "At least one stock adjustment is required",
+          duplicate_product: "Each product may only appear once in a stock adjustment",
+          actor_required: "Could not identify the admin making the adjustment",
+        }
+        const adjustmentKey = Object.keys(adjustmentErrors).find(k => message.includes(k))
+        if (adjustmentKey) return buildError(adjustmentErrors[adjustmentKey], 400)
         return buildError(message, 500)
       }
       // Store Sale Logged — the sale row and every stock deduction were
@@ -487,6 +539,12 @@ export async function POST(req: NextRequest) {
         if (sa.table === "store_supply_confirmations" || sa.table === "store_supply_lines") {
           return buildError("Store supplies must be confirmed through the atomic trips action", 400)
         }
+        // A balance written here would bypass the adjustment log and could
+        // overwrite a concurrent sale. Manual changes go through the audited
+        // adjustment RPC, which locks the row and records the reason.
+        if (sa.table === "store_stock") {
+          return buildError("Stock balances can only be changed through a stock adjustment with a reason", 400)
+        }
         const rolesForTable = TABLE_ROLES[sa.table] || ["Admin"]
         if (!auth.roles.some(r => rolesForTable.includes(r))) {
           return buildError(`Access denied for ${sa.action} on ${sa.table}`, 403)
@@ -580,12 +638,24 @@ export async function POST(req: NextRequest) {
               if (sa.table === "store_sales" && sa.data.status === "Posted" && (!r || r.length === 0)) {
                 throw new Error("Sale is not in Confirmed status or is a truck load out")
               }
+              // A sale update that matches no row is a silent failure: the
+              // caller believes the sale changed while it is still in its old
+              // state. Fail the whole transaction instead.
+              if (sa.table === "store_sales" && (!r || r.length === 0)) {
+                throw new Error("Sale not found or no longer in the expected state - nothing was changed")
+              }
               execResult = r
               break
             }
             case "delete": {
               if (!sa.filters || Object.keys(sa.filters).length === 0) {
                 throw new Error("filters are required for delete")
+              }
+              // Deleting a sale would leave its bags deducted forever. Sales are
+              // voided by setting status to Rejected, which the DB trigger uses
+              // to restore the stock.
+              if (sa.table === "store_sales") {
+                throw new Error("Store sales cannot be deleted; reject the sale instead")
               }
               let q = supabaseAdmin.from(sa.table).delete()
               for (const [k, v] of Object.entries(sa.filters)) {
@@ -742,6 +812,13 @@ export async function POST(req: NextRequest) {
       return buildError("Store supplies must be confirmed through the atomic trips action", 400)
     }
 
+    // A balance written here would bypass the adjustment log and could
+    // overwrite a concurrent sale. Manual changes go through the audited
+    // adjustment RPC, which locks the row and records the reason.
+    if (table === "store_stock") {
+      return buildError("Stock balances can only be changed through a stock adjustment with a reason", 400)
+    }
+
     if (table === "customer_charts" && action !== "insert" && !auth.roles.some(r => ["Admin", "SuperAdmin"].includes(r))) {
       return buildError("Only admins can modify or delete chart records", 403)
     }
@@ -844,12 +921,13 @@ export async function POST(req: NextRequest) {
           return buildError("filters are required for update", 400)
         }
 
-        // Store Sale Rejected — a rejected sale is void, so the bags it took
-        // go back on the shelf. That movement is made by the database trigger
-        // trg_store_sales_stock_sync, in the same transaction as this update,
-        // so the sale and the stock can never disagree. Who may reject is
-        // decided by validateStatusTransition below, which the transaction
-        // path uses as well.
+        // Store Sale Rejected — a rejected sale is void, but its bags only
+        // go back on the shelf when the caller says they returned. The
+        // database trigger trg_store_sales_stock_sync applies that choice in
+        // the same transaction as this update, so the sale and the stock can
+        // never disagree. Who may reject, and the required answer, are decided
+        // by validateStatusTransition below, which the transaction path uses
+        // as well.
 
         // Store Sale Posted — dedicated atomic posting transition
         if (table === "store_sales" && data.status === "Posted") {
@@ -975,6 +1053,18 @@ export async function POST(req: NextRequest) {
         const { data: result, error } = await query.select()
         if (error) {
           console.error("Mutation failed", error)
+          // Trigger safety nets when a writer bypasses the API checks: a new
+          // rejection must state the bags' fate, and a rejection's stock effect
+          // or basket must not be rewritten after the fact.
+          if (error.message?.includes("goods_returned_required")) {
+            return buildError("Choose whether the rejected bags came back to the store", 400)
+          }
+          if (error.message?.includes("rejection_stock_effect_is_immutable")) {
+            return buildError("The rejection's stock effect is final. Correct the stock with an audited adjustment.", 400)
+          }
+          if (error.message?.includes("rejected_sale_items_are_immutable")) {
+            return buildError("A rejected sale's items are final. Resubmit the sale to change it.", 400)
+          }
           if (process.env.NODE_ENV === 'development') {
             const errAny = error as unknown as Record<string, unknown>
             return buildError(`DB Error: ${errAny.message || String(error)} (code: ${errAny.code}, details: ${errAny.details}, hint: ${errAny.hint})`, 500)
@@ -983,11 +1073,11 @@ export async function POST(req: NextRequest) {
         }
         const row = result?.[0] as Record<string, unknown> | undefined
 
-        // A stock update that matched no row is a silent failure: PostgREST
-        // reports no error, the caller believes the balance moved, and the
-        // stock ledger silently drifts. Fail loudly instead.
-        if (table === "store_stock" && (!result || result.length === 0)) {
-          return buildError("Stock row not found - nothing was changed", 400)
+        // A sale status change, resubmit or reason edit that matches no row
+        // must not report success: the caller would believe the sale changed
+        // while it is still in its old state.
+        if (table === "store_sales" && (!result || result.length === 0)) {
+          return buildError("Sale not found or no longer in the expected state - nothing was changed", 400)
         }
 
         // Customer Payment Posted
@@ -1067,6 +1157,12 @@ export async function POST(req: NextRequest) {
       case "delete": {
         if (!filters || Object.keys(filters).length === 0) {
           return buildError("filters are required for delete", 400)
+        }
+        // Keep the stock ledger consistent: a sale must be voided via the
+        // Rejected status (which records what happened to the bags), never
+        // deleted.
+        if (table === "store_sales") {
+          return buildError("Store sales cannot be deleted; reject the sale instead", 400)
         }
         let query = supabaseAdmin.from(table).delete()
         query = applyFilters(query, filters)
