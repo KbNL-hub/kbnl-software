@@ -623,9 +623,9 @@ export async function POST(req: NextRequest) {
                 throw new Error("filters are required for update")
               }
               let q = supabaseAdmin.from(sa.table).update(sa.data)
-              // Atomic posting predicate: only transition from Confirmed, reject truck_load_out
+              // Atomic posting predicate: only transition from Confirmed
               if (sa.table === "store_sales" && sa.data.status === "Posted") {
-                q = q.eq("status", "Confirmed").neq("sale_type", "truck_load_out")
+                q = q.eq("status", "Confirmed")
               }
               for (const [k, v] of Object.entries(sa.filters)) {
                 q = q.eq(k, v)
@@ -636,7 +636,7 @@ export async function POST(req: NextRequest) {
                 throw new Error(error.message || "Sub-action failed")
               }
               if (sa.table === "store_sales" && sa.data.status === "Posted" && (!r || r.length === 0)) {
-                throw new Error("Sale is not in Confirmed status or is a truck load out")
+                throw new Error("Sale is not in Confirmed status")
               }
               // A sale update that matches no row is a silent failure: the
               // caller believes the sale changed while it is still in its old
@@ -937,10 +937,9 @@ export async function POST(req: NextRequest) {
           // Set posted_by and posted_at server-side
           data.posted_by = auth.userId
           data.posted_at = new Date().toISOString()
-          // Atomic predicate: only transition from Confirmed, reject truck_load_out
+          // Atomic predicate: only transition from Confirmed
           let postQuery = supabaseAdmin.from(table).update(data)
             .eq("status", "Confirmed")
-            .neq("sale_type", "truck_load_out")
           for (const [k, v] of Object.entries(filters)) {
             postQuery = postQuery.eq(k, v)
           }
@@ -950,7 +949,7 @@ export async function POST(req: NextRequest) {
             return buildError("Failed to post store sale. Try again.", 500)
           }
           if (!postResult || postResult.length === 0) {
-            return buildError("Sale is not in Confirmed status or is a truck load out", 400)
+            return buildError("Sale is not in Confirmed status", 400)
           }
           // Notify broker for every updated sale
           for (const postRow of postResult || []) {

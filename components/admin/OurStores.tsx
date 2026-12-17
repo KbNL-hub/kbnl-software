@@ -327,7 +327,7 @@ export default function OurStores() {
     }
 
     const valid = editProducts.filter(p => p.product.trim() && p.balance.trim() !== "")
-    if (valid.length === 0) return setMessage("Add at least one product with a counted balance")
+    if (valid.length === 0) return setMessage("Enter a new balance for at least one product")
 
     const seen = new Set<string>()
     for (const line of valid) {
@@ -338,7 +338,7 @@ export default function OurStores() {
       }
       seen.add(key)
       if (!/^\d+$/.test(line.balance.trim())) {
-        return setMessage(`Invalid balance for ${product}`)
+        return setMessage(`Enter a whole number of bags for ${product}`)
       }
     }
 
@@ -350,7 +350,7 @@ export default function OurStores() {
       }))
 
     if (adjustments.length === 0) {
-      return setMessage("No balances have changed")
+      return setMessage("Every new balance matches the current balance, so there is nothing to post")
     }
 
     setSubmitting(true)
@@ -388,7 +388,9 @@ export default function OurStores() {
     boxSizing: "border-box",
     borderRadius: 8,
     border: "1px solid #e2e8f0",
-    fontSize: FONT_SIZE.base,
+    // 16px on a phone stops iOS Safari from zooming the field on focus, which
+    // otherwise blows the modal layout out of the viewport.
+    fontSize: isMobile ? 16 : FONT_SIZE.base,
     background: "white",
     color: "#0f172a",
     minHeight: 48,
@@ -402,6 +404,15 @@ export default function OurStores() {
     fontSize: FONT_SIZE.sm,
     fontWeight: 500,
   }
+
+  // Lines that will actually move stock. Used to label and enable the submit
+  // button, so the admin can see the size of the batch before posting it.
+  const pendingChanges = editProducts.filter(
+    (line) =>
+      line.product.trim() !== "" &&
+      /^\d+$/.test(line.balance.trim()) &&
+      parseInt(line.balance, 10) !== line.current,
+  ).length
 
   return (
     <div
@@ -1131,34 +1142,53 @@ export default function OurStores() {
             alignItems: "center",
             justifyContent: "center",
             zIndex: 100,
-            padding: 24,
+            padding: isMobile ? 12 : 24,
           }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
             style={{
               background: "white",
-              borderRadius: 16,
-              padding: 32,
+              borderRadius: isMobile ? 14 : 16,
+              padding: isMobile ? 16 : 32,
               width: "100%",
-              maxWidth: 760,
-              maxHeight: "90vh",
+              maxWidth: 620,
+              // 100% of the padded overlay keeps the sheet inside the visible
+              // area on a phone, including when the keyboard is open.
+              maxHeight: isMobile ? "100%" : "90vh",
               overflowY: "auto",
+              overscrollBehavior: "contain",
               boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
             }}
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
-              <div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, marginBottom: isMobile ? 14 : 20 }}>
+              <div style={{ minWidth: 0 }}>
                 <h3 style={{ margin: 0, color: "#0f172a", fontSize: FONT_SIZE.xl, fontWeight: 700 }}>
                   Stock Adjustment
                 </h3>
-                <p style={{ margin: "4px 0 0", color: "#64748b", fontSize: FONT_SIZE.sm }}>
+                <p style={{ margin: "4px 0 0", color: "#64748b", fontSize: FONT_SIZE.sm, wordBreak: "break-word" }}>
                   {editingStore.store_name}
                 </p>
               </div>
               <button
                 onClick={closeModals}
-                style={{ background: "none", border: "none", color: "#94a3b8", cursor: "pointer", padding: 4 }}
+                aria-label="Close"
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "#94a3b8",
+                  cursor: "pointer",
+                  padding: 4,
+                  flexShrink: 0,
+                  // A finger needs more than the 20px glyph to hit.
+                  minWidth: 44,
+                  minHeight: 44,
+                  marginTop: -10,
+                  marginRight: -10,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
               >
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <line x1="18" y1="6" x2="6" y2="18" />
@@ -1175,101 +1205,118 @@ export default function OurStores() {
                 borderRadius: 8,
                 color: "#1e4f7a",
                 fontSize: FONT_SIZE.sm,
-                marginBottom: 20,
+                lineHeight: 1.5,
+                marginBottom: isMobile ? 14 : 20,
               }}
             >
-              Enter the counted balance. Every change is recorded with the previous balance, the
-              new balance, the reason and your name. Sales and supplies keep moving stock while
-              this window is open, so the database locks the row and applies the difference to the
-              balance it finds.
+              Adjust the stock balance for each product. Stock
+              keeps moving while this window is open, so the software locks each row before it edits.
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 22 }}>
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "1.4fr 100px 130px 80px 40px",
-                  gap: 8,
-                  alignItems: "center",
-                  color: "#64748b",
-                  fontSize: FONT_SIZE.xs,
-                  fontWeight: 600,
-                  textTransform: "uppercase",
-                  letterSpacing: "0.04em",
-                }}
-              >
-                <span>Product</span>
-                <span style={{ textAlign: "right" }}>Current</span>
-                <span>Counted</span>
-                <span style={{ textAlign: "right" }}>Change</span>
-                <span />
-              </div>
-
+            <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 22 }}>
               {editProducts.map((line, idx) => {
                 const trimmed = line.balance.trim()
                 const parsed = /^\d+$/.test(trimmed) ? parseInt(trimmed, 10) : NaN
+                const hasValue = trimmed !== ""
                 const delta = Number.isNaN(parsed) ? null : parsed - line.current
-                const deltaColor = delta === null ? "#94a3b8" : delta > 0 ? "#15803d" : delta < 0 ? "#b91c1c" : "#64748b"
+                const positive = delta !== null && delta > 0
 
                 return (
                   <div
                     key={idx}
                     style={{
-                      display: "grid",
-                      gridTemplateColumns: "1.4fr 100px 130px 80px 40px",
-                      gap: 8,
-                      alignItems: "center",
+                      border: `1.5px solid ${hasValue ? "#0070f3" : "#e2e8f0"}`,
+                      background: hasValue ? "#f8fbff" : "white",
+                      borderRadius: 12,
+                      padding: isMobile ? 14 : 16,
+                      transition: "border-color 0.15s ease, background 0.15s ease",
                     }}
                   >
-                    {line.isNew ? (
-                      <select
-                        value={line.product}
-                        onChange={(e) => {
-                          const next = [...editProducts]
-                          next[idx].product = e.target.value
-                          setEditProducts(next)
-                        }}
-                        style={{
-                          ...inputStyle,
-                          appearance: "none",
-                          background: "#f9f9f9 url(\"data:image/svg+xml,%3Csvg width='12' height='8' viewBox='0 0 12 8' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' stroke='%23999' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") no-repeat right 14px center",
-                        }}
-                      >
-                        <option value="">Select product</option>
-                        {allProducts
-                          .filter(p => !editProducts.some((other, otherIdx) => otherIdx !== idx && other.product === p))
-                          .map((p) => (
-                            <option key={p} value={p}>{p}</option>
-                          ))}
-                      </select>
-                    ) : (
-                      <div
-                        style={{
-                          padding: "12px 14px",
-                          background: "#f8fafc",
-                          border: "1px solid #e2e8f0",
-                          borderRadius: 8,
-                          color: "#0f172a",
-                          fontWeight: 600,
-                          fontSize: FONT_SIZE.base,
-                          minHeight: 48,
-                          display: "flex",
-                          alignItems: "center",
-                        }}
-                      >
-                        {line.product}
+                    <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        {line.isNew ? (
+                          <select
+                            aria-label="Product"
+                            value={line.product}
+                            onChange={(e) => {
+                              const next = [...editProducts]
+                              next[idx].product = e.target.value
+                              setEditProducts(next)
+                            }}
+                            style={{
+                              ...inputStyle,
+                              appearance: "none",
+                              background: "#f9f9f9 url(\"data:image/svg+xml,%3Csvg width='12' height='8' viewBox='0 0 12 8' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1.5L6 6.5L11 1.5' stroke='%23999' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") no-repeat right 14px center",
+                            }}
+                          >
+                            <option value="">Select product</option>
+                            {allProducts
+                              .filter(p => !editProducts.some((other, otherIdx) => otherIdx !== idx && other.product === p))
+                              .map((p) => (
+                                <option key={p} value={p}>{p}</option>
+                              ))}
+                          </select>
+                        ) : (
+                          <div style={{ color: "#0f172a", fontWeight: 700, fontSize: FONT_SIZE.base, wordBreak: "break-word", lineHeight: 1.35 }}>
+                            {line.product}
+                          </div>
+                        )}
                       </div>
-                    )}
 
-                    <div style={{ textAlign: "right", color: "#475569", fontSize: FONT_SIZE.sm }}>
-                      {line.current.toLocaleString()}
+                      {line.isNew && (
+                        <button
+                          onClick={() => setEditProducts(editProducts.filter((_, i) => i !== idx))}
+                          title="Remove this product"
+                          aria-label={`Remove ${line.product || "product"}`}
+                          style={{
+                            width: 44,
+                            height: 44,
+                            flexShrink: 0,
+                            background: "#fef2f2",
+                            border: "1px solid #fecaca",
+                            borderRadius: 10,
+                            cursor: "pointer",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            color: "#ef4444",
+                          }}
+                        >
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </button>
+                      )}
                     </div>
 
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 12, marginTop: 12 }}>
+                      <span
+                        style={{
+                          color: "#64748b",
+                          fontSize: FONT_SIZE.xs,
+                          fontWeight: 600,
+                          textTransform: "uppercase",
+                          letterSpacing: "0.04em",
+                        }}
+                      >
+                        Current balance
+                      </span>
+                      <span style={{ color: "#0f172a", fontWeight: 700, fontSize: FONT_SIZE.sm, whiteSpace: "nowrap" }}>
+                        {line.isNew ? "Not stocked yet" : line.current.toLocaleString()}
+                      </span>
+                    </div>
+
+                    <label style={{ ...labelStyle, marginTop: 12 }}>
+                      New balance
+                    </label>
                     <ModernInput
                       type="number"
+                      inputMode="numeric"
                       min="0"
                       step="1"
                       placeholder="0"
+                      aria-label={`New balance for ${line.product || "product"}`}
                       value={line.balance}
                       onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
                         const next = [...editProducts]
@@ -1279,34 +1326,35 @@ export default function OurStores() {
                       style={inputStyle}
                     />
 
-                    <div style={{ textAlign: "right", fontWeight: 700, color: deltaColor, fontSize: FONT_SIZE.sm }}>
-                      {delta === null ? "—" : delta > 0 ? `+${delta}` : delta}
-                    </div>
-
-                    <div>
-                      {line.isNew ? (
-                        <button
-                          onClick={() => setEditProducts(editProducts.filter((_, i) => i !== idx))}
-                          title="Remove this new product line"
+                    <div style={{ marginTop: 8, minHeight: 22 }}>
+                      {!hasValue ? (
+                        <span style={{ color: "#94a3b8", fontSize: FONT_SIZE.xs, lineHeight: 1.45 }}>
+                          Leave blank to keep {line.isNew ? "this product" : line.product} unchanged.
+                        </span>
+                      ) : delta === null ? (
+                        <span style={{ color: "#b91c1c", fontSize: FONT_SIZE.xs, fontWeight: 600 }}>
+                          Enter a whole number of bags.
+                        </span>
+                      ) : delta === 0 ? (
+                        <span style={{ color: "#64748b", fontSize: FONT_SIZE.xs, fontWeight: 600 }}>
+                          No change
+                        </span>
+                      ) : (
+                        <span
                           style={{
-                            width: 40,
-                            height: 40,
-                            background: "#fef2f2",
-                            border: "1px solid #fecaca",
-                            borderRadius: 8,
-                            cursor: "pointer",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            color: "#ef4444",
+                            display: "inline-block",
+                            padding: "4px 10px",
+                            borderRadius: 999,
+                            background: positive ? "#ecfdf5" : "#fef2f2",
+                            color: positive ? "#15803d" : "#b91c1c",
+                            border: `1px solid ${positive ? "#bbf7d0" : "#fecaca"}`,
+                            fontSize: FONT_SIZE.xs,
+                            fontWeight: 700,
                           }}
                         >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                            <line x1="18" y1="6" x2="6" y2="18" />
-                            <line x1="6" y1="6" x2="18" y2="18" />
-                          </svg>
-                        </button>
-                      ) : null}
+                          {positive ? "+" : "−"}{Math.abs(delta!)} bags
+                        </span>
+                      )}
                     </div>
                   </div>
                 )
@@ -1315,14 +1363,15 @@ export default function OurStores() {
               <button
                 onClick={() => setEditProducts([...editProducts, { product: "", current: 0, balance: "", isNew: true }])}
                 style={{
-                  padding: "10px 16px",
+                  padding: "14px 16px",
+                  minHeight: 48,
                   background: "#f8fafc",
                   border: "1px dashed #cbd5e1",
-                  borderRadius: 8,
+                  borderRadius: 10,
                   cursor: "pointer",
                   color: "#475569",
-                  fontWeight: 500,
-                  fontSize: FONT_SIZE.sm,
+                  fontWeight: 600,
+                  fontSize: FONT_SIZE.base,
                   transition: "all 0.2s ease",
                   display: "flex",
                   alignItems: "center",
@@ -1352,7 +1401,7 @@ export default function OurStores() {
                 as="textarea"
                 rows={3}
                 maxLength={500}
-                placeholder="e.g. Physical count 11 Dec 2026 — book: Classic 4,700; Supaset 734; Supafix 399"
+                placeholder="e.g. Duplicate restock on 16 Nov — Supaset overstated by 800 bags"
                 value={adjustmentReason}
                 onChange={e => setAdjustmentReason(e.target.value)}
                 style={{ ...inputStyle, minHeight: 84, resize: "vertical", fontFamily: "inherit" }}
@@ -1381,7 +1430,13 @@ export default function OurStores() {
               </div>
             )}
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            {pendingChanges === 0 && (
+              <p style={{ margin: "0 0 10px", color: "#94a3b8", fontSize: FONT_SIZE.xs, textAlign: "center" }}>
+                No changes yet — enter a new balance for at least one product.
+              </p>
+            )}
+
+            <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 10 }}>
               <button
                 onClick={closeModals}
                 style={{
@@ -1393,28 +1448,32 @@ export default function OurStores() {
                   cursor: "pointer",
                   fontWeight: 700,
                   fontSize: 15,
-                  minHeight: 44,
+                  minHeight: 48,
                 }}
               >
                 Cancel
               </button>
               <button
                 onClick={handleSaveStock}
-                disabled={submitting}
+                disabled={submitting || pendingChanges === 0}
                 style={{
                   padding: "12px 16px",
                   background: "#0070f3",
                   color: "white",
                   border: "none",
                   borderRadius: 8,
-                  cursor: submitting ? "not-allowed" : "pointer",
+                  cursor: submitting || pendingChanges === 0 ? "not-allowed" : "pointer",
                   fontWeight: 700,
                   fontSize: 15,
-                  minHeight: 44,
-                  opacity: submitting ? 0.7 : 1,
+                  minHeight: 48,
+                  opacity: submitting || pendingChanges === 0 ? 0.55 : 1,
                 }}
               >
-                {submitting ? "Posting..." : "Post adjustment"}
+                {submitting
+                  ? "Posting..."
+                  : pendingChanges > 0
+                    ? `Post ${pendingChanges} change${pendingChanges === 1 ? "" : "s"}`
+                    : "Post adjustment"}
               </button>
             </div>
 
@@ -1449,7 +1508,7 @@ export default function OurStores() {
                       }}
                     >
                       <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
-                        <span style={{ color: "#0f172a", fontWeight: 600, fontSize: FONT_SIZE.sm }}>
+                        <span style={{ color: "#0f172a", fontWeight: 600, fontSize: FONT_SIZE.sm, wordBreak: "break-word", minWidth: 0 }}>
                           {a.product}
                         </span>
                         <span
@@ -1463,11 +1522,11 @@ export default function OurStores() {
                           {a.delta > 0 ? `+${a.delta}` : a.delta} bags
                         </span>
                       </div>
-                      <div style={{ marginTop: 2, color: "#64748b", fontSize: FONT_SIZE.xs }}>
+                      <div style={{ marginTop: 4, color: "#64748b", fontSize: FONT_SIZE.xs, wordBreak: "break-word", lineHeight: 1.45 }}>
                         {a.previous_balance.toLocaleString()} → {a.new_balance.toLocaleString()} ·{" "}
                         {new Date(a.created_at).toLocaleString()}
                       </div>
-                      <div style={{ marginTop: 4, color: "#475569", fontSize: FONT_SIZE.xs }}>
+                      <div style={{ marginTop: 4, color: "#475569", fontSize: FONT_SIZE.xs, wordBreak: "break-word", lineHeight: 1.45 }}>
                         {a.reason}
                       </div>
                       <div style={{ marginTop: 2, color: "#94a3b8", fontSize: FONT_SIZE.xs }}>

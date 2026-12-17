@@ -620,7 +620,7 @@ export default function StoreSales() {
         return
       }
       if (Array.isArray(data) && data.length === 0) {
-        setMessage("Sale is not in Confirmed status or is a truck load out. Refresh and try again.")
+        setMessage("Sale is not in Confirmed status. Refresh and try again.")
         return
       }
       closePostModal()
@@ -1118,7 +1118,7 @@ export default function StoreSales() {
                           <div key={idx} style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "baseline", fontSize: FONT_SIZE.sm, color: "#475569" }}>
                             <span style={{ fontWeight: 600, color: "#0f172a" }}>{item2.product}</span>
                             <span>× {item2.quantity} bags</span>
-                            {item2.price_per_bag != null && (
+                            {item.sale_type !== "truck_load_out" && item2.price_per_bag != null && (
                               <span>· {formatAmount(item2.price_per_bag)}/bag</span>
                             )}
                           </div>
@@ -1319,7 +1319,7 @@ export default function StoreSales() {
                               <div key={idx}>
                                 <span style={{ fontWeight: 600 }}>{line.product}</span>
                                 <span style={{ color: "#64748b" }}> × {line.quantity}</span>
-                                {line.price_per_bag != null && <span style={{ color: "#64748b" }}> @ {formatAmount(line.price_per_bag)}</span>}
+                                {item.sale_type !== "truck_load_out" && line.price_per_bag != null && <span style={{ color: "#64748b" }}> @ {formatAmount(line.price_per_bag)}</span>}
                               </div>
                             ))}
                           </div>
@@ -1661,11 +1661,11 @@ onClick={() => handleResubmit(item)}
               <p style={{ margin: 0, fontSize: FONT_SIZE.sm, color: "#0f172a", fontWeight: 600 }}>{postingSale.store_name}</p>
               {postingSale.items.map((item, idx) => (
                 <p key={idx} style={{ margin: "4px 0 0", fontSize: FONT_SIZE.sm, color: "#64748b" }}>
-                  {item.product} × {item.quantity} bags{item.price_per_bag != null ? ` · ${formatAmount(item.price_per_bag)}/bag` : ""}
+                  {item.product} × {item.quantity} bags{postingSale.sale_type !== "truck_load_out" && item.price_per_bag != null ? ` · ${formatAmount(item.price_per_bag)}/bag` : ""}
                 </p>
               ))}
               <p style={{ margin: "4px 0 0", fontSize: FONT_SIZE.sm, color: "#475569", fontWeight: 500 }}>
-                Total: {formatAmount(activityTotal(postingSale))} · {postingSale.total_quantity} bags
+                Total: {postingSale.sale_type === "truck_load_out" ? "—" : formatAmount(activityTotal(postingSale))} · {postingSale.total_quantity} bags
               </p>
               {postingSale.broker_name && (
                 <p style={{ margin: "4px 0 0", fontSize: FONT_SIZE.sm, color: "#64748b" }}>
