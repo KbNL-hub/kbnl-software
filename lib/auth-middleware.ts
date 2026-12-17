@@ -1,6 +1,12 @@
 import { createClient } from '@supabase/supabase-js'
 import { NextRequest, NextResponse } from 'next/server'
 import { ApiError } from './api-error'
+import {
+  APP_LOCKDOWN_CODE,
+  APP_LOCKDOWN_MESSAGE,
+  isAppLocked,
+  isLockdownExemptPath,
+} from './app-lockdown'
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -14,6 +20,10 @@ export interface AuthContext {
 }
 
 export async function requireAuth(req: NextRequest): Promise<AuthContext> {
+  if (isAppLocked() && !isLockdownExemptPath(req.nextUrl.pathname)) {
+    throw new ApiError(APP_LOCKDOWN_CODE, APP_LOCKDOWN_MESSAGE, 503)
+  }
+
   const authHeader = req.headers.get('Authorization')
   if (!authHeader?.startsWith('Bearer ')) {
     throw ApiError.unauthorized('Missing or invalid authorization header')

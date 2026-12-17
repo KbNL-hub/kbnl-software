@@ -14,6 +14,10 @@
 - NEXT_PUBLIC_SUPABASE_ANON_KEY
 - SUPABASE_SERVICE_ROLE_KEY
 - NEXT_PUBLIC_APP_URL
+- APP_LOCKDOWN (server-only): `true`, `1`, `yes`, or `on` locks the app; `false`, unset, or any other value leaves it unlocked. On Vercel, set the variable and redeploy (environment changes do not affect an existing deployment). Locally, add it to `.env.local` and restart the dev server.
+  - Lock screen: `/locked`; public status: `/api/auth/status`.
+  - Notification exceptions while locked: `/api/cron/notifications`, `/api/push/subscribe`, `/api/push/unsubscribe`, `/api/push/cleanup`. `/api/push/send` and `/api/push/debug` stay blocked.
+  - Locking makes no database changes and does not revoke sessions. To unlock, set `APP_LOCKDOWN=false` and redeploy; `/locked` then redirects to `/login`.
 
 ---
 

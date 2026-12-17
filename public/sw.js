@@ -69,6 +69,11 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
+  // Lockdown status and lock screen must always hit the network, never the cache.
+  if (url.pathname === '/api/auth/status' || url.pathname === '/locked') {
+    return;
+  }
+
   // NEVER cache Supabase API calls — always fetch fresh
   if (url.hostname.includes('supabase.co')) {
     event.respondWith(fetch(request));
